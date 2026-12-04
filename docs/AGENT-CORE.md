@@ -5,7 +5,7 @@ Issue #1. Branch `claude/agent-core`. Base commit `efad733`.
 Pure Kotlin, no Android imports anywhere in the package. That is a hard rule,
 not a preference: it keeps every security decision reachable from plain JVM unit
 tests, which is where the proof lives. `app/src/test/java/org/moe/agent/core/`
-holds 80 of them.
+holds 98 of them.
 
 The core does not replace `org.moe.agent.Planner`. The existing planner is the
 one-shot UI path that ships today; this package is the multi-step layer above
@@ -154,23 +154,52 @@ Not enforceable by the compiler, so it is review's job:
 - A provider's own `requiresConfirmation` flag is never trusted. Approval is the
   gate's decision and the user's.
 
-## For Gemini (#2)
+## Screen perception (`ScreenState.kt`) — the seam for Gemini (#2)
 
-`ScreenState` should produce `Observation` objects directly:
+The accessibility service builds `ScreenNode` objects **directly in Kotlin**.
+There is deliberately no JSON parser between the service and the core: putting
+one between two components of the same app adds attack surface for nothing.
+JSON appears only at the end, when `ScreenSerializer` writes a prompt.
 
 ```kotlin
-Observation(
-    runId = run.runId, step = run.steps,
-    kind = ObservationKind.SCREEN_TREE,
-    text = TaggedText.fromWorld(compactJson),
-    capturedAtMillis = SystemClock.elapsedRealtime(),
-    sourceLabel = packageName
+val snapshot = ScreenSnapshot(
+    packageName = root.packageName.toString(),
+    nodes = nodes,                       // ScreenNode.masked(...) for isPassword
+    capturedAtMillis = SystemClock.elapsedRealtime()
 )
+
+when (val intake = ScreenGuard.intake(snapshot, config.packages, run.runId, run.steps)) {
+    is ScreenIntake.Accepted -> run.observe(intake.observation)   // journals the scan
+    is ScreenIntake.Rejected -> status(intake.rejection.reason)
+}
 ```
 
-Then `run.observe(observation)` returns the `InjectionReport` and journals it.
-Masking `isPassword` nodes before serialisation stays correct and necessary —
-the gate's `targetIsPasswordField` is the second barrier, not a replacement.
+`ScreenGuard` checks the snapshot **after** the Android layer has done its own
+masking, and refuses it when:
+
+| Code | Meaning |
+|---|---|
+| `no-package` | snapshot without a package name |
+| `blocked-package` | package on the blocklist |
+| `package-not-allowlisted` | package not explicitly approved |
+| `masking-failed` | a node marked `isMasked` still carries text or a description |
+
+`masking-failed` rejects the **whole snapshot**, not the offending node. If
+masking broke once in a pass, it may have broken elsewhere in the same pass.
+This is a second barrier, not a replacement: masking `isPassword` nodes in the
+service stays correct and necessary. Use `ScreenNode.masked(...)` so the
+invariant holds by construction.
+
+Serialisation keeps a masked node's **position and nothing else**, so a planner
+can say "the password field is here" without ever seeing the content. Size
+limits (`DEFAULT_MAX_BYTES` 4096, `MAX_NODES` 120, `MAX_TEXT_PER_NODE` 200) are
+part of the security story: an oversized screen dump pushes the real
+instructions out of a model's context, which is a cheap way to make a planner
+forget its rules. Oversized screens are truncated with a `"truncated": n` marker
+rather than dropped.
+
+Screen content is `Origin.WORLD` and goes through the injection scanner like
+page text — an app's own labels are no more trustworthy than a web page's.
 
 `GateContext.currentPackage` must be the package actually in the foreground at
 decision time, not when the observation was taken. The staleness check covers
