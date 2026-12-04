@@ -29,11 +29,20 @@ Defence against planted instructions has three layers, in this order:
 
 1. **Type** — the above. This is the layer that actually holds.
 2. **Prompt shape** — `PromptBuilder` puts world content inside a per-run fence
-   token and strips anything imitating that token or a role marker.
+   token and strips anything imitating that token or a role marker. The block
+   header is part of this: a source label is reduced to letters, digits and
+   `.-_:/@+`, so it cannot contain a bracket or a line break and therefore
+   cannot close its own block or forge a second header.
 3. **Scanner** — `InjectionScanner` flags known patterns (German and English)
    so attempts land in the journal. A tripwire, not a wall.
 
 Never treat layer 3 as the reason it is safe to feed page text to a model.
+
+Scan content in **every shape it reaches a prompt in**, and union the findings
+(`InjectionReport.plus`). Encoding hides signatures: JSON escaping turns a
+screen tree into a single line, and every line-anchored signature then matches
+only at offset 0. `ScreenGuard` therefore scans the reported fields and the
+serialized tree, not just the tree.
 
 ## Data model (`Model.kt`)
 
@@ -240,7 +249,13 @@ forget its rules. Oversized screens are truncated with a `"truncated": n` marker
 rather than dropped.
 
 Screen content is `Origin.WORLD` and goes through the injection scanner like
-page text — an app's own labels are no more trustworthy than a web page's.
+page text — an app's own labels are no more trustworthy than a web page's. It
+is scanned twice: once as the fields the app reported, once as the JSON that
+reaches the prompt, with the findings unioned. A node id and class name are
+scanned too, because a masked node is serialized with nothing else. A pattern
+in a node that the size cap later drops is still reported: it was on screen,
+and a tripwire that only fires on what survived our own truncation reports the
+cap rather than the attempt.
 
 `GateContext.currentPackage` must be the package actually in the foreground at
 decision time, not when the observation was taken. The staleness check covers
