@@ -18,8 +18,23 @@ object ActionPolicy {
     fun isHttps(value: String): Boolean = try {
         val uri = URI(value)
         uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() &&
-            uri.userInfo == null && (uri.port == -1 || uri.port == 443)
+            uri.userInfo == null && (uri.port == -1 || uri.port == 443) &&
+            isPublicHostName(uri.host)
     } catch (_: Exception) { false }
+
+    // Conservative lexical filter for the prototype, not a DNS/network isolation boundary.
+    // Reject every IP literal (including IPv6) and single-label/local names.
+    private fun isPublicHostName(raw: String): Boolean {
+        val host = raw.lowercase(Locale.ROOT).trimEnd('.')
+        if (host.length > 253 || host == "localhost" ||
+            listOf(".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".test", ".invalid")
+                .any { host.endsWith(it) }) return false
+        val labels = host.split('.')
+        return labels.size >= 2 &&
+            labels.all { it.length in 1..63 && it.matches(Regex("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")) } &&
+            labels.last().matches(Regex("[a-z][a-z0-9-]*")) &&
+            !labels.last().startsWith("0x")
+    }
 
     fun validate(plan: Plan): PlanResult {
         val value = plan.value.trim()
@@ -50,7 +65,9 @@ object LocalPlanner : Planner {
             "suche nach " to Action.SEARCH, "suche " to Action.SEARCH, "karte " to Action.MAP)
         if (t.startsWith("https://", ignoreCase = true))
             return ActionPolicy.validate(Plan(Action.OPEN_URL, t))
-        for ((prefix, action) in prefixes) {
+        for ((prefix, action) in prefixes.sortedByDescending { it.first.length }) {
+            if (t.equals(prefix.trimEnd(), ignoreCase = true))
+                return PlanResult.Rejected("Auftrag ohne Inhalt.")
             if (t.startsWith(prefix, ignoreCase = true))
                 return ActionPolicy.validate(Plan(action, t.drop(prefix.length)))
         }
