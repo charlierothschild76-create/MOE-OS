@@ -2,6 +2,9 @@ package org.moe.agent
 
 import org.junit.Assert.*
 import org.junit.Test
+import org.moe.agent.core.AgentAction
+import org.moe.agent.core.TaggedText
+import org.moe.agent.core.TaskParser
 
 class PlannerTest {
     private fun allowed(action: Action, value: String) = PlanResult.Allowed(Plan(action, value))
@@ -69,5 +72,56 @@ class PlannerTest {
     }
     @Test fun rejectControlCharacters() {
         assertTrue(ActionPolicy.validate(Plan(Action.SEARCH, "a\u0000b")) is PlanResult.Rejected)
+    }
+
+    // --- Parser consolidation: LocalPlanner is an adapter over core.TaskParser
+    //     and owns no prefix table. These tests pin the adapter contract and the
+    //     property that made the consolidation worth doing: there is no second
+    //     prefix table left that can drift away from the first one.
+
+    @Test fun localPlannerAgreesWithTheCoreParser() {
+        val tasks = listOf(
+            "Suche nach Android", "Suche   nach   Android", "Suche nach", "Suche nach   ",
+            "Suche", "Karte Offenbach", "Karte", "Zeige Karte Offenbach", "Zeige Karte",
+            "Öffne Seite", "Öffne https://example.com", "Oeffne https://example.com",
+            "https://example.com", "Sende eine Nachricht", "Suchergebnisse anzeigen",
+            " ", "a".repeat(2001), "Suche nach a\u0000b"
+        )
+        for (task in tasks) {
+            val fromCore = TaskParser.parse(TaggedText.fromUser(task))
+            val fromPlanner = LocalPlanner.plan(task)
+            if (fromCore == null || fromCore.action is AgentAction.Unknown) {
+                assertTrue(task, fromPlanner is PlanResult.Rejected)
+            } else {
+                // Understood by the core parser: the adapter either allows it or
+                // ActionPolicy refuses the value. It never changes the action.
+                val expected = when (val a = fromCore.action) {
+                    is AgentAction.Search -> Action.SEARCH
+                    is AgentAction.OpenUrl -> Action.OPEN_URL
+                    is AgentAction.ShowMap -> Action.MAP
+                    else -> fail("unexpected action for '" + task + "': " + a)
+                }
+                if (fromPlanner is PlanResult.Allowed) assertEquals(task, expected, fromPlanner.plan.action)
+            }
+        }
+    }
+
+    @Test fun exactPrefixDoesNotBecomeAShorterCommand() {
+        // Before consolidation core.TaskParser read "Suche nach" as a search for
+        // "nach" while this file refused it. Both paths now refuse it.
+        for (command in listOf("Suche nach", "Suche nach\t", "Öffne Seite", "Zeige Karte", "Oeffne"))
+            assertTrue(command, LocalPlanner.plan(command) is PlanResult.Rejected)
+    }
+
+    @Test fun whitespaceRunsBetweenPrefixWordsAreTolerated() {
+        assertEquals(allowed(Action.SEARCH, "Android"), LocalPlanner.plan("Suche   nach  Android"))
+        assertEquals(allowed(Action.MAP, "Offenbach"), LocalPlanner.plan("Zeige  Karte  Offenbach"))
+    }
+
+    @Test fun unsupportedCoreActionsAreNotExecutable() {
+        // The adapter has no catch-all: an action with no Action to map onto is
+        // refused by name rather than reaching the UI.
+        for (type in listOf("READ_SCREEN", "FINISH", "CLICK_NODE", "INPUT_TEXT"))
+            assertTrue(type, ActionPolicy.validateProposal(ActionProposal(type, "x")) is PlanResult.Rejected)
     }
 }
