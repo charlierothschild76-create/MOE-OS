@@ -125,7 +125,21 @@ object PolicyGate {
         ActionKind.CLICK_NODE, ActionKind.INPUT_TEXT
     )
 
-    private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    /**
+     * One label of a domain name: letters, digits and inner hyphens, nothing
+     * else. Underscores and percent escapes are excluded by construction.
+     */
+    private val LABEL = Regex("""[a-z0-9](?:[a-z0-9-]*[a-z0-9])?""")
+
+    /**
+     * Suffixes that resolve inside the local network or are reserved for
+     * non-public use: mDNS, the names home routers and corporate DNS hand out,
+     * and the reserved names of RFC 2606 and RFC 6761.
+     */
+    private val LOCAL_SUFFIXES = listOf(
+        ".local", ".localhost", ".internal", ".lan", ".home", ".home.arpa",
+        ".test", ".invalid"
+    )
 
     /**
      * Structural URL check. Stricter than a scheme comparison:
@@ -142,7 +156,16 @@ object PolicyGate {
      *    address at this stage,
      *  - single-label hosts (`https://router/`, `https://localhost/`) are
      *    refused: a name with no dot resolves inside the local network,
-     *  - `.local` is refused, which is mDNS.
+     *  - local and reserved suffixes are refused; see [LOCAL_SUFFIXES].
+     *
+     * The numeric refusal is carried by the **shape of a name**, not by a
+     * pattern over octets. A regex of `\d{1,3}` per octet looked equivalent and
+     * was not: it has to know how wide an octet may be written, and a
+     * zero-padded one is wider. `0177.0.0.1` and `127.0.0.0001` passed that
+     * regex, and `java.net.URI` hands both back as a host. The rule used
+     * instead is that the last label of a domain name begins with a letter. No
+     * spelling of an IPv4 address does, in any base or padding, so one rule
+     * covers every notation and there is no width left to get wrong.
      *
      * **This is a lexical check, not network isolation.** A perfectly ordinary
      * domain name can resolve to 127.0.0.1 or to a private address, and nothing
@@ -170,12 +193,31 @@ object PolicyGate {
         // whatever form it was written. Refusing the bracket form covers every
         // notation at once: compressed, expanded and IPv4-mapped.
         if (host.startsWith("[") || host.contains(':')) return false
-        if (IPV4_LITERAL.matches(host)) return false
-        // No dot means the name is resolved inside the local network.
-        if (!host.contains('.')) return false
-        if (host.endsWith(".local")) return false
+        if (host.length > 253) return false
 
-        if (blockedHosts.any { it.equals(host, ignoreCase = true) }) return false
+        val labels = host.split('.')
+        // No dot means the name is resolved inside the local network.
+        if (labels.size < 2) return false
+        if (labels.any { it.length !in 1..63 || !LABEL.matches(it) }) return false
+        // The one rule that refuses every numeric spelling; see the doc above.
+        if (labels.last()[0] !in 'a'..'z') return false
+        if (LOCAL_SUFFIXES.any { host.endsWith(it) }) return false
+
+        // An entry covers the name and everything under it. An entry for
+        // "tracker.example" that still allowed "www.tracker.example" would miss
+        // the form most sites actually serve. The leading dot is what keeps
+        // "evil.example" from also blocking "notevil.example".
+        //
+        // Entries are normalised exactly like the host, because the host was
+        // normalised and they were not: written "Tracker.Example.",
+        // ".tracker.example" or with a stray space, an entry matched nothing at
+        // all. A blocklist line that silently covers nothing is worse than no
+        // line, because it reads as protection. A blank entry is dropped rather
+        // than matched, so a stray comma cannot block every host.
+        if (blockedHosts.any { entry ->
+                val e = entry.trim().lowercase().trim('.')
+                e.isNotEmpty() && (host == e || host.endsWith(".$e"))
+            }) return false
         return true
     }
 

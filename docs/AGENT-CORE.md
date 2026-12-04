@@ -95,8 +95,47 @@ user info (kills `https://real.example@evil.example`), no non-default port, and
 enumerated private ranges and let `[0:0:0:0:0:0:0:1]`, `[::ffff:127.0.0.1]` and
 `[fd00::1]` through. Refusing literals outright has no false negatives to keep
 correct, and a user agent has no business being pointed at a bare address at
-this stage. Single-label hosts (`https://router/`) and `.local` are refused too,
-because both resolve inside the local network.
+this stage. Single-label hosts (`https://router/`) and the local and reserved
+suffixes (`.local`, `.localhost`, `.internal`, `.lan`, `.home`, `.home.arpa`,
+`.test`, `.invalid`) are refused too, because they resolve inside the local
+network or are reserved from public use.
+
+**Refuse by the shape of a name, not by a pattern over its digits.** The
+numeric refusal used to be a regex of `\d{1,3}` per octet. That looked
+equivalent to "no IPv4 literal" and was not: it has to know how wide an octet
+may be *written*, and a zero-padded one is wider. `0177.0.0.1`,
+`0000.0.0.1`, `0010.0.0.1`, `127.0.0.0001` and `0010.0010.0010.0010` all passed
+that regex, and `java.net.URI` hands every one of them back as a host. Measured
+on one machine, the same string resolves to different addresses depending on who
+resolves it — `getaddrinfo` reads `0177.0.0.1` as `127.0.0.1`, Java's
+`InetAddress` reads it as `177.0.0.1`, and `127.0.0.0001` is loopback to both.
+The core cannot know which resolver the Android layer will end up using, which
+is the *same* argument that made this function refuse literals outright instead
+of enumerating ranges. The rule now is that **the last label of a domain name
+begins with a letter**; no spelling of an IPv4 address does, in any base or
+padding, so one rule covers every notation and there is no width left to get
+wrong.
+
+**A blocklist entry covers the name and everything under it.** `blockedHosts`
+used to compare for exact equality against an unnormalised entry, so an entry
+for `tracker.example` still allowed `www.tracker.example` — the form most sites
+actually serve — and an entry written `tracker.example.`, `.tracker.example` or
+with a stray space matched nothing at all. Entries are now normalised exactly
+like the host (trimmed, lowercased, outer dots stripped) and match the name or
+any subdomain of it. The leading dot is the boundary that keeps `evil.example`
+from also blocking `notevil.example`; a blank entry is dropped rather than
+matched, so a stray comma in a config file cannot refuse every host. A blocklist
+line that silently covers nothing is worse than no line, because it reads as
+protection.
+
+**One URL check, in the core.** `ActionPolicy.isHttps` in `Planner.kt` is a call
+onto `isAllowedUrl`. Before that it was a second implementation, and the two had
+drifted the same way the two prefix tables had: the UI carried a label-based
+host rule, the core a regex over octets, and they disagreed on `0177.0.0.1`,
+`127.0.0.0001`, `host.internal`, `nas.lan`, `box.home`, `router.home.arpa`,
+`x.test` and `y.invalid`. On every one of those the **core** was the lenient
+side — the wrong way round, because the UI path ends at a confirmation button
+while the core path is what the bounded multi-step loop asks.
 
 > **This is a lexical check, not network isolation.** An ordinary domain name
 > can resolve to `127.0.0.1` or to a private address and nothing here would
@@ -278,11 +317,11 @@ PR #3 hardens `Planner.kt` along the same findings this core was built on, and
 the two agree: typed results instead of exceptions, case-insensitive prefixes,
 bounded payloads, unknown proposals refused locally.
 
-They overlap in one place: `TaskParser` here and `LocalPlanner` there both map
-German command text to an action. They are kept apart for now because
-`TaskParser` speaks the core's types (`TaggedText`, `Proposal`,
-`AgentAction`) and `LocalPlanner` speaks the UI's. Consolidating onto one is
-worth doing once PR #3 is merged; doing it before would mean editing a file that
-is under review in another PR.
+They overlapped in two places, and both are now consolidated onto the core
+since PR #3 merged: `LocalPlanner` is an adapter over `TaskParser` (no second
+prefix table), and `ActionPolicy.isHttps` is a call onto
+`PolicyGate.isAllowedUrl` (no second URL check). In both cases the duplicates
+had already drifted by the time they were merged, which is the argument for not
+keeping a second copy of a check that decides what the agent may do.
 
 Review notes on PR #3 are in the PR itself.

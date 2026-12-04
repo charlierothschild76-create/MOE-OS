@@ -1,11 +1,10 @@
 package org.moe.agent
 
 import org.moe.agent.core.AgentAction
+import org.moe.agent.core.PolicyGate
 import org.moe.agent.core.Proposal
 import org.moe.agent.core.TaggedText
 import org.moe.agent.core.TaskParser
-import java.net.URI
-import java.util.Locale
 
 enum class Action { SEARCH, OPEN_URL, MAP, ANSWER }
 data class Plan(val action: Action, val value: String)
@@ -19,26 +18,23 @@ interface Planner { fun plan(task: String): PlanResult }
 data class ActionProposal(val type: String, val target: String)
 
 object ActionPolicy {
-    fun isHttps(value: String): Boolean = try {
-        val uri = URI(value)
-        uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() &&
-            uri.userInfo == null && (uri.port == -1 || uri.port == 443) &&
-            isPublicHostName(uri.host)
-    } catch (_: Exception) { false }
-
-    // Conservative lexical filter for the prototype, not a DNS/network isolation boundary.
-    // Reject every IP literal (including IPv6) and single-label/local names.
-    private fun isPublicHostName(raw: String): Boolean {
-        val host = raw.lowercase(Locale.ROOT).trimEnd('.')
-        if (host.length > 253 || host == "localhost" ||
-            listOf(".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".test", ".invalid")
-                .any { host.endsWith(it) }) return false
-        val labels = host.split('.')
-        return labels.size >= 2 &&
-            labels.all { it.length in 1..63 && it.matches(Regex("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")) } &&
-            labels.last().matches(Regex("[a-z][a-z0-9-]*")) &&
-            !labels.last().startsWith("0x")
-    }
+    /**
+     * Delegates to [PolicyGate.isAllowedUrl]. There is one URL check in the
+     * project, in the core, and this is the adapter onto it.
+     *
+     * Before this delegation there were two, and they had drifted — the same
+     * way the two prefix tables had. This file carried a label-based host rule;
+     * the core carried a regex over octets. They disagreed on
+     * `https://0177.0.0.1/`, `https://127.0.0.0001/`, `https://host.internal/`,
+     * `https://nas.lan/` and `https://x.test/`, and on every one of them the
+     * **core** was the lenient side. That is the wrong way round: this path
+     * ends at a confirmation button in the prototype, the core path is what the
+     * bounded multi-step loop asks. The stricter rule moved into the core and
+     * this became a call.
+     *
+     * Still a lexical filter, not DNS or network isolation.
+     */
+    fun isHttps(value: String): Boolean = PolicyGate.isAllowedUrl(value)
 
     fun validate(plan: Plan): PlanResult {
         val value = plan.value.trim()

@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.moe.agent.ActionPolicy
 
 class PolicyGateTest {
 
@@ -197,6 +198,144 @@ class PolicyGateTest {
     fun blockedHostIsRefused() {
         assertFalse(PolicyGate.isAllowedUrl("https://tracker.example", setOf("tracker.example")))
         assertTrue(PolicyGate.isAllowedUrl("https://ok.example", setOf("tracker.example")))
+    }
+
+    @Test
+    fun aZeroPaddedOctetIsStillAnIpLiteral() {
+        // The old check was a regex of \d{1,3} per octet, so it only ever saw
+        // an octet written at most three digits wide. java.net.URI hands these
+        // back as a host, and they are addresses: measured on one machine,
+        // getaddrinfo reads "0177.0.0.1" as 127.0.0.1 while Java's own
+        // InetAddress reads it as 177.0.0.1 — and "127.0.0.0001" is loopback
+        // to both. The gate cannot know which resolver the Android layer will
+        // use, which is the same argument that made it refuse literals outright
+        // instead of enumerating ranges.
+        for (url in listOf(
+            "https://0177.0.0.1/",
+            "https://0127.0.0.1/",
+            "https://0000.0.0.1/",
+            "https://0010.0.0.1/",
+            "https://127.0.0.0001/",
+            "https://0010.0010.0010.0010/"
+        )) {
+            assertFalse(url, PolicyGate.isAllowedUrl(url))
+        }
+    }
+
+    @Test
+    fun aNumericHostIsRefusedByNameShapeNotByOctetWidth() {
+        // The guarantee is carried by the last label, so it does not depend on
+        // how many digits an octet was written with or in what base.
+        for (url in listOf(
+            "https://1.2.3.4/", "https://01.02.03.04/", "https://0x7f.0x0.0x0.0x1/",
+            "https://example.com.1/", "https://a.0x1/", "https://host.123/"
+        )) {
+            assertFalse(url, PolicyGate.isAllowedUrl(url))
+        }
+    }
+
+    @Test
+    fun localAndReservedSuffixesAreRefused() {
+        // The UI-side check already refused these; the core did not, and the
+        // core is the path the agent loop asks.
+        for (url in listOf(
+            "https://host.internal/", "https://nas.lan/", "https://box.home/",
+            "https://router.home.arpa/", "https://x.test/", "https://y.invalid/",
+            "https://z.localhost/", "https://printer.local/"
+        )) {
+            assertFalse(url, PolicyGate.isAllowedUrl(url))
+        }
+    }
+
+    @Test
+    fun aBlockedHostAlsoCoversItsSubdomains() {
+        // An entry that blocked "tracker.example" and still allowed
+        // "www.tracker.example" missed the form most sites actually serve.
+        val blocked = setOf("tracker.example")
+        for (url in listOf(
+            "https://tracker.example/",
+            "https://www.tracker.example/",
+            "https://a.b.tracker.example/",
+            "https://WWW.TRACKER.EXAMPLE/",
+            "https://www.tracker.example./"
+        )) {
+            assertFalse(url, PolicyGate.isAllowedUrl(url, blocked))
+        }
+    }
+
+    @Test
+    fun aBlockedHostDoesNotCoverANameThatMerelyEndsWithIt() {
+        // The dot boundary: suffix matching without it would block an unrelated
+        // domain, and a gate that refuses too much gets switched off.
+        val blocked = setOf("evil.example")
+        assertTrue(PolicyGate.isAllowedUrl("https://notevil.example/", blocked))
+        assertTrue(PolicyGate.isAllowedUrl("https://evil.example.org/", blocked))
+    }
+
+    @Test
+    fun blockedHostEntriesAreNormalisedLikeTheHost() {
+        // The host was lowercased and stripped of trailing dots and the entries
+        // were not, so these spellings matched nothing at all. A blocklist line
+        // that silently covers nothing reads as protection and is not.
+        for (entry in listOf(
+            "tracker.example", "tracker.example.", ".tracker.example",
+            "Tracker.Example", " tracker.example ", ".Tracker.Example."
+        )) {
+            assertFalse(entry, PolicyGate.isAllowedUrl("https://tracker.example/", setOf(entry)))
+            assertFalse(entry, PolicyGate.isAllowedUrl("https://www.tracker.example/", setOf(entry)))
+        }
+    }
+
+    @Test
+    fun aBlankBlockedHostEntryDoesNotBlockEverything() {
+        // Normalising entries must not turn a stray comma in a config file into
+        // a gate that refuses every host.
+        for (entry in listOf("", " ", ".", "..")) {
+            assertTrue(entry, PolicyGate.isAllowedUrl("https://example.com/", setOf(entry)))
+        }
+    }
+
+    @Test
+    fun ordinaryNamesSurviveTheStricterHostRule() {
+        // Counter-check in the other direction: the rule must not refuse real
+        // names. Punycode matters — it is a label of letters, digits and inner
+        // hyphens, and an IDN host arrives in exactly that form.
+        for (url in listOf(
+            "https://example.com", "https://example.com./",
+            "https://xn--mller-kva.example/", "https://a-b.c-d.example/",
+            "https://sub.domain.example/pfad?a=1&b=2",
+            "https://my-site.co.uk/", "https://x1.example/"
+        )) {
+            assertTrue(url, PolicyGate.isAllowedUrl(url))
+        }
+    }
+
+    @Test
+    fun theCoreAndTheUiCheckCannotDriftApartAgain() {
+        // ActionPolicy.isHttps is a call onto this function now, so there is one
+        // implementation rather than two. What this test can still check is that
+        // nobody reintroduces a second one that disagrees: it runs both sides
+        // over a spread of spellings rather than a handful, so drift has to be
+        // narrow to survive. It is honest about its limit — it pins agreement,
+        // not the absence of a duplicate.
+        val schemes = listOf("https", "HTTPS", "http", "file")
+        val hosts = listOf(
+            "example.com", "example.com.", "sub.domain.example", "xn--mller-kva.example",
+            "my-site.co.uk", "127.0.0.1", "0177.0.0.1", "127.0.0.0001", "0010.0.0.1",
+            "8.8.8.8", "2130706433", "localhost", "localhost.", "router", "nas.lan",
+            "host.internal", "box.home", "router.home.arpa", "x.test", "y.invalid",
+            "printer.local", "z.localhost", "[::1]", "[fd00::1]", "a_b.example",
+            "a..b.example", "example.com@evil.example", "example.com:8080",
+            "example.com:443", "tracker.example", "www.tracker.example"
+        )
+        var compared = 0
+        for (scheme in schemes) for (host in hosts) {
+            val url = "$scheme://$host/pfad?a=1"
+            assertEquals(url, PolicyGate.isAllowedUrl(url), ActionPolicy.isHttps(url))
+            compared++
+        }
+        // Guard against the loop silently collapsing to nothing.
+        assertEquals(schemes.size * hosts.size, compared)
     }
 
     // --- Allowlist and writing actions ---------------------------------------
