@@ -90,6 +90,19 @@ class AgentRun(
     private val cancelled = AtomicBoolean(false)
     private val epoch = AtomicInteger(0)
 
+    /**
+     * Guards the terminal transition only. An atomic flag was not enough: the
+     * UI calling [cancel] while a worker was inside [evaluate] could have its
+     * `StoppedByUser` overwritten by the worker's later `Completed`, so a run
+     * the user stopped reported success.
+     *
+     * Scope note, so nobody reads more into this than it does: only the
+     * terminal result is serialised. The step counters are not, and the class
+     * is not thread-safe in general. It expects one worker plus a UI thread
+     * that may cancel at any moment.
+     */
+    private val terminalLock = Any()
+
     private var stepsTaken = 0
     private var retriesOnCurrentStep = 0
     private var consecutiveFailures = 0
@@ -105,9 +118,13 @@ class AgentRun(
     /** Stop the run. Idempotent and safe to call from the UI thread at any time. */
     fun cancel() {
         if (cancelled.compareAndSet(false, true)) {
-            epoch.incrementAndGet()
-            finished = RunResult.StoppedByUser(stepsTaken)
-            log("cancelled", "Nutzer hat gestoppt.")
+            synchronized(terminalLock) {
+                epoch.incrementAndGet()
+                if (finished == null) {
+                    finished = RunResult.StoppedByUser(stepsTaken)
+                    log("cancelled", "Nutzer hat gestoppt.")
+                }
+            }
         }
     }
 
@@ -144,9 +161,9 @@ class AgentRun(
         finished?.let { return StepDecision.Finished(it) }
 
         if (cancelled.get()) {
-            val result = RunResult.StoppedByUser(stepsTaken)
-            finished = result
-            return StepDecision.Finished(result)
+            // finish() keeps whatever terminal result was set first, so this
+            // cannot replace a result that cancel() already recorded.
+            return finish(RunResult.StoppedByUser(stepsTaken), "Lauf war bereits gestoppt.")
         }
 
         if (stepsTaken >= budget.maxSteps) {
@@ -210,9 +227,7 @@ class AgentRun(
 
         if (!accepts(resultEpoch)) {
             log("stale-result", "Ergebnis aus Epoche $resultEpoch verworfen.")
-            val result = finished ?: RunResult.StoppedByUser(stepsTaken)
-            finished = result
-            return StepDecision.Finished(result)
+            return finish(RunResult.StoppedByUser(stepsTaken), "Ergebnis aus alter Epoche verworfen.")
         }
 
         // The deadline is checked here too, not only in evaluate(). The retry
@@ -286,12 +301,21 @@ class AgentRun(
         } else null
     }
 
-    private fun finish(result: RunResult, why: String): StepDecision.Finished {
-        finished = result
-        epoch.incrementAndGet()
-        log("finished", why)
-        return StepDecision.Finished(result)
-    }
+    /**
+     * Set the terminal result, exactly once. The first result to arrive is the
+     * one that stands; a later one does not replace it. That is what keeps a
+     * `Completed` produced by a worker from overwriting the `StoppedByUser` of
+     * a user who pressed stop while that worker was running.
+     */
+    private fun finish(result: RunResult, why: String): StepDecision.Finished =
+        synchronized(terminalLock) {
+            val existing = finished
+            if (existing != null) return@synchronized StepDecision.Finished(existing)
+            finished = result
+            epoch.incrementAndGet()
+            log("finished", why)
+            StepDecision.Finished(result)
+        }
 
     private fun log(event: String, detail: String) {
         journal.append(JournalEntry(runId, stepsTaken, clock(), event, detail))

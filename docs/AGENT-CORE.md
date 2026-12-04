@@ -5,7 +5,7 @@ Issue #1. Branch `claude/agent-core`. Base commit `efad733`.
 Pure Kotlin, no Android imports anywhere in the package. That is a hard rule,
 not a preference: it keeps every security decision reachable from plain JVM unit
 tests, which is where the proof lives. `app/src/test/java/org/moe/agent/core/`
-holds 108 of them.
+holds 113 of them.
 
 The core does not replace `org.moe.agent.Planner`. The existing planner is the
 one-shot UI path that ships today; this package is the multi-step layer above

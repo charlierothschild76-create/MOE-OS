@@ -158,7 +158,12 @@ object PolicyGate {
         if (uri.userInfo != null) return false
         if (uri.port != -1 && uri.port != 443) return false
 
-        val host = uri.host?.lowercase()
+        // A trailing DNS root dot makes two spellings of the same name compare
+        // differently: "blocked.example." slipped past a blocklist entry for
+        // "blocked.example", "router.local." past the .local rule, and
+        // "localhost." past the single-label rule by gaining a dot. URI.host
+        // keeps the dot, so it has to come off before any name comparison.
+        val host = uri.host?.lowercase()?.trimEnd('.')
         if (host.isNullOrBlank()) return false
 
         // URI.getHost() returns an IPv6 literal wrapped in square brackets, in

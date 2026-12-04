@@ -120,6 +120,85 @@ class AgentRunTest {
         assertEquals(first, r.result())
     }
 
+    /**
+     * Reproduces the reported race without threads. The journal is called from
+     * inside evaluate(), so cancelling there puts the stop exactly where a UI
+     * thread would land: after the gate allowed the action, before the run
+     * records its terminal result.
+     */
+    @Test
+    fun stopDuringEvaluationIsNotOverwrittenByCompletion() {
+        val clock = TestClock()
+        lateinit var r: AgentRun
+        var cancelledOnce = false
+        val hook = object : Journal {
+            val entries = mutableListOf<JournalEntry>()
+            override fun append(entry: JournalEntry) {
+                entries.add(entry)
+                if (entry.event == "allowed" && !cancelledOnce) {
+                    cancelledOnce = true
+                    r.cancel()
+                }
+            }
+        }
+        r = AgentRun(
+            runId = "run-1", task = TaggedText.fromUser("Suche nach Android"),
+            config = PolicyConfig.milestone01(), journal = hook, clock = clock
+        )
+
+        val decision = r.evaluate(
+            Proposal(AgentAction.Finish, Origin.MODEL, "fertig", null), ctx(clock)
+        )
+
+        assertTrue(decision is StepDecision.Finished)
+        assertTrue(
+            "stop must win over a completion produced by the in-flight evaluation, got ${r.result()}",
+            r.result() is RunResult.StoppedByUser
+        )
+        assertTrue((decision as StepDecision.Finished).result is RunResult.StoppedByUser)
+    }
+
+    @Test
+    fun stopDuringOutcomeRecordingIsNotOverwritten() {
+        val clock = TestClock()
+        lateinit var r: AgentRun
+        var cancelledOnce = false
+        val hook = object : Journal {
+            override fun append(entry: JournalEntry) {
+                if (entry.event == "step-ok" && !cancelledOnce) {
+                    cancelledOnce = true
+                    r.cancel()
+                }
+            }
+        }
+        r = AgentRun(
+            runId = "run-1", task = TaggedText.fromUser("Suche nach Android"),
+            budget = RunBudget(maxSteps = 1), config = PolicyConfig.milestone01(),
+            journal = hook, clock = clock
+        )
+        r.evaluate(search(), ctx(clock))
+        r.recordOutcome(Outcome.Success(null), r.currentEpoch)
+
+        assertTrue(
+            "stop must win over BudgetExhausted, got ${r.result()}",
+            r.result() is RunResult.StoppedByUser
+        )
+    }
+
+    @Test
+    fun theFirstTerminalResultIsTheOneThatStands() {
+        val clock = TestClock()
+        val r = run(budget = RunBudget(maxSteps = 1), clock = clock)
+        r.evaluate(search(), ctx(clock))
+        r.recordOutcome(Outcome.Success(null), r.currentEpoch)
+        val first = r.result()
+        assertTrue(first is RunResult.BudgetExhausted)
+
+        // A later cancel does not rewrite history.
+        r.cancel()
+        assertEquals(first, r.result())
+    }
+
     @Test
     fun acceptsRejectsStaleEpochs() {
         val r = run()

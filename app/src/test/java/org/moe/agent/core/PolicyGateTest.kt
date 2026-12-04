@@ -164,6 +164,24 @@ class PolicyGateTest {
     }
 
     @Test
+    fun aTrailingDnsRootDotDoesNotBypassHostChecks() {
+        // "blocked.example." is the same name as "blocked.example", and
+        // "localhost." gains a dot that would satisfy the single-label rule.
+        assertFalse(PolicyGate.isAllowedUrl("https://blocked.example./", setOf("blocked.example")))
+        assertFalse(PolicyGate.isAllowedUrl("https://router.local./"))
+        assertFalse(PolicyGate.isAllowedUrl("https://localhost./"))
+        assertFalse(PolicyGate.isAllowedUrl("https://localhost../"))
+        assertFalse(PolicyGate.isAllowedUrl("https://127.0.0.1./"))
+        assertFalse(PolicyGate.isAllowedUrl("https://./"))
+    }
+
+    @Test
+    fun aTrailingDotOnAnOrdinaryDomainIsStillAccepted() {
+        // Normalising must not turn a valid fully-qualified name into a refusal.
+        assertTrue(PolicyGate.isAllowedUrl("https://example.com./"))
+    }
+
+    @Test
     fun ordinaryDomainsStillPass() {
         for (url in listOf(
             "https://example.com",
