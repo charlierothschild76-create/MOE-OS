@@ -45,6 +45,28 @@ class PlannerTest {
     @Test fun unknownDoesNotExecute() {
         assertTrue(LocalPlanner.plan("Sende eine Nachricht") is PlanResult.Rejected)
     }
+    @Test fun rejectEmptyCommandPrefixes() {
+        for (command in listOf("Suche nach", "Suche nach   ", "Suche ", "Karte  ", "Öffne Seite", "Öffne Seite  "))
+            assertTrue(command, LocalPlanner.plan(command) is PlanResult.Rejected)
+    }
+    @Test fun rejectLiteralAndLocalHosts() {
+        for (url in listOf("https://127.0.0.1/admin", "https://192.168.0.1/", "https://localhost/x",
+            "https://10.0.0.5/", "https://172.16.3.4/", "https://169.254.169.254/",
+            "https://drucker.local/", "https://localhost./", "https://[::1]/",
+            "https://[0:0:0:0:0:0:0:1]/", "https://[::ffff:127.0.0.1]/", "https://[fd00::1]/",
+            "https://2130706433/", "https://127.1/", "https://0x7f.0.0.0x1/",
+            "https://intranet/", "https://router.home.arpa/")) {
+            assertFalse(url, ActionPolicy.isHttps(url))
+            assertTrue(ActionPolicy.validate(Plan(Action.OPEN_URL, url)) is PlanResult.Rejected)
+        }
+    }
+    @Test fun allowPublicNamedHosts() {
+        for (url in listOf("https://example.com", "HTTPS://example.com", "https://www.google.com/search?q=1",
+            "https://sub.domain.example/pfad")) assertTrue(url, ActionPolicy.isHttps(url))
+    }
+    @Test fun rejectLowercaseActionTypeByContract() {
+        assertTrue(ActionPolicy.validateProposal(ActionProposal("search", "Android")) is PlanResult.Rejected)
+    }
     @Test fun rejectControlCharacters() {
         assertTrue(ActionPolicy.validate(Plan(Action.SEARCH, "a\u0000b")) is PlanResult.Rejected)
     }
