@@ -5,7 +5,7 @@ Issue #1. Branch `claude/agent-core`. Base commit `efad733`.
 Pure Kotlin, no Android imports anywhere in the package. That is a hard rule,
 not a preference: it keeps every security decision reachable from plain JVM unit
 tests, which is where the proof lives. `app/src/test/java/org/moe/agent/core/`
-holds 113 of them.
+holds 130 of them.
 
 The core does not replace `org.moe.agent.Planner`. The existing planner is the
 one-shot UI path that ships today; this package is the multi-step layer above
@@ -127,9 +127,25 @@ Error handling: `Retryable` is retried up to the budget, then becomes
 approvals) abort the run, so a model that keeps proposing refused actions cannot
 spin. Success resets the streak.
 
-Every decision goes to a `Journal`. `InMemoryJournal` for tests; the Android
-layer supplies an append-only file. Journal the injection verdict and the
-denial code, never raw screen content.
+Every decision goes to a `Journal`. `InMemoryJournal` for tests, `FileJournal`
+for the app.
+
+`FileJournal` is append-only, one tab-separated record per line. Line-based
+rather than JSON because an audit trail is read by people under time pressure
+and by `grep`, and because a truncated write costs the last line instead of the
+whole file. Tabs, newlines and control characters in a field are escaped, so a
+crafted detail string cannot forge a record. Details are capped at 300
+characters and the file rotates at 256 KB, keeping exactly one previous
+generation.
+
+Two rules about what goes in it:
+
+- **Verdicts, not content.** The run journals the injection verdict and the
+  denial code, never the text they came from. A log that mirrors every screen
+  the agent read is a password file with extra steps. There is a test for this
+  (`theJournalRecordsVerdictsNotScreenContent`).
+- **A failed write never takes the run down.** I/O errors go to the `onError`
+  callback; `append` does not throw.
 
 ## Providers (`Providers.kt`, `MiniJson.kt`)
 

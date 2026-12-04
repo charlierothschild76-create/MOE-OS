@@ -144,6 +144,44 @@ class ScreenStateTest {
     }
 
     @Test
+    fun theSizeLimitCountsBytesNotCharacters() {
+        // Counting UTF-16 units let CJK screens reach roughly twice the cap,
+        // because one such character is three bytes.
+        val cjk = (1..12).map { node("n$it", "字".repeat(200)) }
+        val json = ScreenSerializer.toCompactJson(snapshot(cjk))
+        val bytes = json.toByteArray(Charsets.UTF_8).size
+        assertTrue(
+            "encoded size $bytes must respect the ${ScreenSerializer.DEFAULT_MAX_BYTES} byte cap",
+            bytes <= ScreenSerializer.DEFAULT_MAX_BYTES
+        )
+        assertTrue(json.contains("truncated"))
+    }
+
+    @Test
+    fun germanUmlautsAlsoCountAsTwoBytes() {
+        val german = (1..60).map { node("n$it", "Größenänderung für Übermäßiges Prüffeld $it") }
+        val json = ScreenSerializer.toCompactJson(snapshot(german))
+        assertTrue(
+            json.toByteArray(Charsets.UTF_8).size <= ScreenSerializer.DEFAULT_MAX_BYTES
+        )
+    }
+
+    @Test
+    fun aTruncatedScreenIsStillValidJson() {
+        // Running out of room while closing the object would be worse than
+        // dropping a node early, so the tail reserve has to hold.
+        val many = (1..300).map { node("n$it", "字".repeat(200)) }
+        for (cap in listOf(200, 512, 1024, 4096)) {
+            val json = ScreenSerializer.toCompactJson(snapshot(many), maxBytes = cap)
+            assertTrue("cap $cap: $json", json.startsWith("{\"package\":"))
+            assertTrue("cap $cap must close: $json", json.endsWith("}"))
+            assertTrue("cap $cap must close the array", json.contains("]"))
+            assertTrue("cap $cap: ${json.toByteArray(Charsets.UTF_8).size} bytes",
+                json.toByteArray(Charsets.UTF_8).size <= cap)
+        }
+    }
+
+    @Test
     fun longNodeTextIsClipped() {
         val json = ScreenSerializer.toCompactJson(snapshot(listOf(node("n1", "x".repeat(5000)))))
         assertTrue(json.length <= ScreenSerializer.DEFAULT_MAX_BYTES)

@@ -144,6 +144,23 @@ object ScreenSerializer {
 
     const val DEFAULT_MAX_BYTES = 4096
 
+    /**
+     * Room kept free for `]`, an optional `,"truncated":NNNN` and `}`.
+     * Generous on purpose: running out of space while closing the object would
+     * produce invalid JSON, which is a worse failure than cutting one node early.
+     */
+    private const val TAIL_RESERVE = 32
+
+    /** UTF-8 length. A German umlaut costs two bytes, a CJK character three. */
+    private fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
+
+    /**
+     * @param maxBytes hard cap on the **encoded UTF-8 size**, not on character
+     *   count. Counting characters let twelve nodes of 200 CJK characters reach
+     *   roughly 7,900 bytes under a 4,096 cap, because one character there is
+     *   three bytes. German text hits the same problem more slowly: every
+     *   umlaut and every ß is two bytes.
+     */
     fun toCompactJson(
         snapshot: ScreenSnapshot,
         maxBytes: Int = DEFAULT_MAX_BYTES,
@@ -153,17 +170,19 @@ object ScreenSerializer {
             .filterNot { it.bounds.isDegenerate && it.text.isNullOrBlank() }
             .take(maxNodes)
 
-        val builder = StringBuilder()
-        builder.append("""{"package":""").append(quote(snapshot.packageName))
-        builder.append(""","nodes":[""")
+        val head = """{"package":""" + quote(snapshot.packageName) + ""","nodes":["""
+        val builder = StringBuilder(head)
+        var usedBytes = utf8Size(head)
 
         var written = 0
         for (node in kept) {
             val entry = nodeJson(node)
-            // +2 leaves room for the closing bracket and brace.
-            if (builder.length + entry.length + 2 > maxBytes) break
+            // One byte for the separating comma from the second entry on.
+            val cost = utf8Size(entry) + if (written > 0) 1 else 0
+            if (usedBytes + cost + TAIL_RESERVE > maxBytes) break
             if (written > 0) builder.append(',')
             builder.append(entry)
+            usedBytes += cost
             written++
         }
         builder.append("]")
