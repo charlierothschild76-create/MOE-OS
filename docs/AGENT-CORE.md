@@ -145,7 +145,19 @@ Two rules about what goes in it:
   the agent read is a password file with extra steps. There is a test for this
   (`theJournalRecordsVerdictsNotScreenContent`).
 - **A failed write never takes the run down.** I/O errors go to the `onError`
-  callback; `append` does not throw.
+  callback; `append` does not throw. The callback runs after the journal lock
+  is released, because the run journals while holding its terminal lock and the
+  two locks must never be taken in opposite orders.
+- **Rotation and append are one operation.** The run is used from a worker
+  thread plus a UI thread that may cancel, and cancelling journals, so two
+  threads do reach `append`. Unserialised, both could pass the size check, one
+  could rename the file away and the other's rename could then fail with the
+  source briefly absent — its `delete()` fallback would remove a file the first
+  thread had already written a record into, losing exactly the record that
+  matters most. The lock covers the whole rotate-plus-write and `readLines`,
+  and it is reentrant because a journal-driven `cancel()` journals again on the
+  same thread. Scope note: this serialises one journal instance in one process.
+  It is not a claim that the rest of the core is thread-safe.
 
 ## Providers (`Providers.kt`, `MiniJson.kt`)
 

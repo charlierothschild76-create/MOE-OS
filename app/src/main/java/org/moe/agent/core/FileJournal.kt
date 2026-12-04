@@ -19,27 +19,61 @@ import java.nio.charset.StandardCharsets
  * and page content never goes in here — [AgentRun] writes decision codes and
  * summaries, and [MAX_DETAIL_CHARS] caps whatever still slips through. A log
  * that mirrors every screen is a password file with extra steps.
+ *
+ * Thread model: [AgentRun] is explicitly used from one worker thread plus a UI
+ * thread that may cancel at any moment, and cancelling journals. So two
+ * threads do reach [append], and rotation plus write is therefore one
+ * serialised operation — see [lock].
  */
 class FileJournal(
     private val file: File,
     /** Rotate once the file passes this size. */
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
-    private val clock: () -> Long = System::currentTimeMillis,
     /** Called when writing fails. Logging must never take the agent down. */
-    private val onError: (IOException) -> Unit = {}
+    private val onError: (IOException) -> Unit = {},
+    /**
+     * Test seam. Runs inside the serialised section with [lock] held, so a
+     * test can observe whether two threads are ever inside it at once. The
+     * default is a no-op and nothing in the app passes it.
+     */
+    private val insideLock: () -> Unit = {}
 ) : Journal {
+
+    /**
+     * Rotation and append are one operation, not two.
+     *
+     * Unsynchronised, both threads could pass the size check; one could rename
+     * the file away; the other's rename could then fail because the source was
+     * briefly absent, and its `delete()` fallback could remove a file the
+     * first thread had already written a record into. The lost record is the
+     * one that matters most — the cancellation the user triggered.
+     *
+     * The monitor is reentrant on purpose. The run journals from inside
+     * `evaluate()`, and a journal-driven `cancel()` on the same thread
+     * journals again; a non-reentrant guard would deadlock that supported
+     * path. There is a test for it.
+     */
+    private val lock = Any()
 
     override fun append(entry: JournalEntry) {
         val line = format(entry)
-        try {
-            rotateIfNeeded()
-            file.parentFile?.mkdirs()
-            file.appendBytes(line.toByteArray(StandardCharsets.UTF_8))
-        } catch (e: IOException) {
-            // A failed journal write must not abort a run that is otherwise
-            // fine. It is reported, not thrown.
-            onError(e)
+        var failure: IOException? = null
+        synchronized(lock) {
+            insideLock()
+            try {
+                rotateIfNeeded()
+                file.parentFile?.mkdirs()
+                file.appendBytes(line.toByteArray(StandardCharsets.UTF_8))
+            } catch (e: IOException) {
+                // A failed journal write must not abort a run that is otherwise
+                // fine. It is reported, not thrown.
+                failure = e
+            }
         }
+        // Reported after the lock is released: [AgentRun] journals while
+        // holding its terminal lock, so a handler that calls back into the run
+        // must not be able to take these two locks in the opposite order.
+        failure?.let(onError)
     }
 
     /**
@@ -74,6 +108,8 @@ class FileJournal(
      * Rotation keeps exactly one previous generation. An agent journal is for
      * recent history; keeping more would quietly grow a long-lived record of
      * everything the user did on their phone.
+     *
+     * Only ever called with [lock] held.
      */
     private fun rotateIfNeeded() {
         if (!file.exists() || file.length() < maxBytes) return
@@ -86,9 +122,15 @@ class FileJournal(
         }
     }
 
-    /** Current journal contents, newest last. Empty when nothing was written. */
-    fun readLines(): List<String> =
+    /**
+     * Current journal contents, newest last. Empty when nothing was written.
+     *
+     * Takes the same lock as [append]: read halfway through a rotation, the
+     * file is momentarily absent and the log would look empty.
+     */
+    fun readLines(): List<String> = synchronized(lock) {
         if (file.exists()) file.readLines(StandardCharsets.UTF_8) else emptyList()
+    }
 
     companion object {
         const val DEFAULT_MAX_BYTES = 256L * 1024L

@@ -10,6 +10,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.atomic.AtomicInteger
 
 class FileJournalTest {
 
@@ -19,10 +21,13 @@ class FileJournalTest {
     private fun journal(
         name: String = "agent.log",
         maxBytes: Long = FileJournal.DEFAULT_MAX_BYTES,
-        onError: (IOException) -> Unit = {}
+        onError: (IOException) -> Unit = {},
+        insideLock: () -> Unit = {}
     ): Pair<FileJournal, File> {
         val file = File(tmp.root, name)
-        return FileJournal(file, maxBytes = maxBytes, onError = onError) to file
+        return FileJournal(
+            file, maxBytes = maxBytes, onError = onError, insideLock = insideLock
+        ) to file
     }
 
     private fun entry(
@@ -197,5 +202,100 @@ class FileJournalTest {
         val written = j.readLines().joinToString("\n")
         assertFalse("screen content must not reach the journal", written.contains("12345"))
         assertTrue("but the verdict must", written.contains("verdächtig"))
+    }
+
+    // --- One worker plus a UI thread that may cancel --------------------------------
+
+    @Test
+    fun rotationAndAppendNeverRunAtTheSameTime() {
+        // AgentRun is documented for one worker thread plus a UI thread that
+        // may cancel, and cancel() journals. So two threads really do reach
+        // append(). Unsynchronised, both pass the size check, one renames the
+        // file away, the other's rename fails with the source absent and its
+        // delete() fallback removes a file the first one had already written
+        // the cancellation into.
+        val inside = AtomicInteger(0)
+        val mostAtOnce = AtomicInteger(0)
+        val (j, _) = journal(
+            name = "parallel.log",
+            insideLock = {
+                val now = inside.incrementAndGet()
+                mostAtOnce.updateAndGet { seen -> maxOf(seen, now) }
+                Thread.sleep(150L)
+                inside.decrementAndGet()
+            }
+        )
+
+        val startTogether = CyclicBarrier(2)
+        val threads = listOf("worker", "ui").map { who ->
+            Thread({
+                startTogether.await()
+                j.append(entry(event = who))
+            }, who)
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000L) }
+        threads.forEach { assertFalse("thread ${it.name} hung", it.isAlive) }
+
+        assertEquals(
+            "rotation and append must be one serialised operation",
+            1, mostAtOnce.get()
+        )
+        val events = j.readLines().mapNotNull { FileJournal.parse(it) }.map { it.event }
+        assertEquals("both records must survive", setOf("worker", "ui"), events.toSet())
+    }
+
+    @Test
+    fun aJournalCallbackThatLogsAgainDoesNotDeadlock() {
+        // The run journals from inside evaluate(), and a cancel() triggered
+        // from a journal callback journals again on the same thread. The lock
+        // has to be reentrant or that supported path hangs forever.
+        val holder = arrayOfNulls<FileJournal>(1)
+        var nested = false
+        val (j, _) = journal(
+            name = "reentrant.log",
+            insideLock = {
+                if (!nested) {
+                    nested = true
+                    holder[0]!!.append(entry(event = "cancelled"))
+                }
+            }
+        )
+        holder[0] = j
+
+        val done = Thread { j.append(entry(event = "step-ok")) }
+        done.start()
+        done.join(10_000L)
+
+        assertFalse("a reentrant append must not deadlock", done.isAlive)
+        val events = j.readLines().mapNotNull { FileJournal.parse(it) }.map { it.event }
+        assertEquals(setOf("step-ok", "cancelled"), events.toSet())
+    }
+
+    @Test
+    fun concurrentWritersStillLeaveExactlyOnePreviousGeneration() {
+        // Behaviour check, not a race detector: serialising rotation must not
+        // change what rotation does. Two writers, many rotations, and the
+        // result still has to look like the single-threaded one.
+        val (j, file) = journal(name = "rotating.log", maxBytes = 512L)
+
+        val startTogether = CyclicBarrier(2)
+        val threads = (1..2).map { id ->
+            Thread({
+                startTogether.await()
+                repeat(120) { j.append(entry(detail = "Eintrag $id/$it", step = it)) }
+            }, "writer-$id")
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(30_000L) }
+        threads.forEach { assertFalse("thread ${it.name} hung", it.isAlive) }
+
+        assertTrue("current file stays bounded", file.length() < 512L + 200L)
+        assertTrue("one previous generation", File(tmp.root, "rotating.log.1").exists())
+        assertFalse("and no more than one", File(tmp.root, "rotating.log.2").exists())
+        assertTrue(
+            "every surviving line must still be a whole record",
+            j.readLines().all { FileJournal.parse(it) != null }
+        )
     }
 }
