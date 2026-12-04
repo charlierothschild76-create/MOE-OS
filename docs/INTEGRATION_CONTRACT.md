@@ -9,3 +9,6 @@ Gemini handover describes ScreenState, MoeAccessibilityService and GeminiCloudPl
 5. Milestones: verified APK and local executor, read-only observation, consented cloud planner, then scoped writes with fresh observation, step/time limits and stop. Launcher and AOSP later.
 
 Claude and Gemini: use own branches and PRs. Request actual source, commit SHA, tests and review. Do not use shell, device-owner or accessibility flags to circumvent protections.
+
+## URL and action contract
+Provider action names must match the uppercase enum exactly; lowercase, malformed and unknown names are rejected. The prototype rejects IP literals and local/single-label hostnames. This lexical check is not a DNS or network sandbox: DNS resolution, redirect/subresource behavior and private-network isolation require further review before autonomous browsing. Do not claim full network isolation.
