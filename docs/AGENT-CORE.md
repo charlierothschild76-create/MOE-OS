@@ -1,0 +1,203 @@
+# Agent core (`org.moe.agent.core`)
+
+Issue #1. Branch `claude/agent-core`. Base commit `efad733`.
+
+Pure Kotlin, no Android imports anywhere in the package. That is a hard rule,
+not a preference: it keeps every security decision reachable from plain JVM unit
+tests, which is where the proof lives. `app/src/test/java/org/moe/agent/core/`
+holds 80 of them.
+
+The core does not replace `org.moe.agent.Planner`. The existing planner is the
+one-shot UI path that ships today; this package is the multi-step layer above
+it. Where the two overlap, see "Relationship to PR #3" at the end.
+
+## The one idea everything rests on
+
+Every piece of text carries where it came from, in the type.
+
+```kotlin
+TaggedText.fromUser(input)    // Origin.USER  — may express intent
+TaggedText.fromModel(reply)   // Origin.MODEL — a proposal, never a command
+TaggedText.fromWorld(pageText)// Origin.WORLD — data, never a command
+```
+
+`asTrustedCommand()` throws for anything that is not `USER`. So a page cannot
+set the goal of a run, and neither can a model. This is enforced by the compiler
+and by tests, not by a filter that can be worded around.
+
+Defence against planted instructions has three layers, in this order:
+
+1. **Type** — the above. This is the layer that actually holds.
+2. **Prompt shape** — `PromptBuilder` puts world content inside a per-run fence
+   token and strips anything imitating that token or a role marker.
+3. **Scanner** — `InjectionScanner` flags known patterns (German and English)
+   so attempts land in the journal. A tripwire, not a wall.
+
+Never treat layer 3 as the reason it is safe to feed page text to a model.
+
+## Data model (`Model.kt`)
+
+| Type | Purpose |
+|---|---|
+| `Origin` | USER / MODEL / WORLD |
+| `TaggedText` | text plus origin; no bare strings cross the boundary |
+| `Observation` | one thing seen, with `capturedAtMillis` and `isStaleAt()` |
+| `AgentAction` | sealed: Search, OpenUrl, ShowMap, Answer, ReadScreen, Finish, ClickNode, InputText, Unknown |
+| `Proposal` | action + who proposed it + rationale + which observation it rests on |
+| `Outcome` | Success / Retryable / Permanent |
+| `GateContext` | current package, password-field flag, clock, staleness limit |
+
+`ClickNode` and `InputText` exist in the vocabulary but are **not** in the
+milestone 0.1 allowlist. They are present so the gate can refuse them by name
+and so enabling them later is a reviewed config change, not a new action type
+nobody has reasoned about.
+
+`AgentAction.Unknown` is why a malformed or hostile model reply becomes a value
+the gate refuses, instead of an exception or a guess.
+
+## Policy gate (`PolicyGate.kt`)
+
+Local, deterministic, no model, no network. Checks run in a fixed order and
+**configuration is consulted last**, so no config can unlock an earlier refusal:
+
+1. hard refusals (`UNKNOWN`)
+2. origin — a proposal from `WORLD` never runs
+3. freshness — a plan on a stale observation is dropped
+4. the configured action allowlist
+5. package scope
+6. per-action checks (URL shape, password field, length)
+
+Stable denial codes for tests and journal: `unknown-action`,
+`untrusted-origin`, `stale-observation`, `not-allowlisted`, `blocked-package`,
+`package-not-allowlisted`, `bad-url`, `password-field`, `empty-value`,
+`too-long`, `no-package`, `user-declined`.
+
+**Packages are an allowlist first.** A blocklist of sensitive apps is unbounded
+— every banking app not on the list stays readable and the list can never be
+complete. `PackagePolicy.allowedPackages` is the real control;
+`DEFAULT_BLOCKED` (credential stores, authenticators, settings, installer, OEM
+security apps) is a second barrier against a mistake in the allowlist. This
+answers the Gemini handover item on extending `BLOCKED_PACKAGES`: extending it
+is worth doing and is done, but it is not the mechanism to rely on.
+
+`isAllowedUrl()` is stricter than a scheme check: case-insensitive scheme, no
+user info (kills `https://real.example@evil.example`), no non-default port, and
+no loopback, private-range, link-local or `.local` host, so a page cannot steer
+the agent at a service on the phone or in the home network.
+
+Nothing that leaves the app is ever auto-approvable: `NEVER_AUTO_APPROVABLE`
+covers SEARCH, OPEN_URL, SHOW_MAP, CLICK_NODE, INPUT_TEXT. Typing into a
+password field is refused with no configuration path around it.
+
+## Multi-step run (`AgentRun.kt`)
+
+Bounded and cancellable. There is deliberately **no loop inside the core** — it
+returns one `StepDecision` at a time and waits to be called again, because the
+user has to be able to approve, stop and see what happened between steps. A loop
+in here would either block the UI or make the stop button advisory.
+
+`RunBudget`: `maxSteps` (8), `maxWallClockMillis` (120s), `maxRetriesPerStep`
+(2), `maxConsecutiveFailures` (2). All finite, all tested.
+
+`StepDecision`: `NeedsApproval` | `AutoRun` | `Refused` | `Continue` | `Retry` |
+`Finished`.
+
+**Cancellation uses a flag and an epoch counter.** `cancel()` bumps the epoch; a
+result that was already in flight arrives with the old epoch and is discarded
+instead of being applied to a run the user has ended. Callers that execute
+asynchronously must capture `currentEpoch` before starting and pass it to
+`recordOutcome`. This generalises the `generation` ticket `MainActivity` already
+uses correctly for its dialog.
+
+Error handling: `Retryable` is retried up to the budget, then becomes
+`Permanent`; consecutive failures (including gate denials and declined
+approvals) abort the run, so a model that keeps proposing refused actions cannot
+spin. Success resets the streak.
+
+Every decision goes to a `Journal`. `InMemoryJournal` for tests; the Android
+layer supplies an append-only file. Journal the injection verdict and the
+denial code, never raw screen content.
+
+## Providers (`Providers.kt`, `MiniJson.kt`)
+
+`ProviderRole` decides the origin of a reply, so a provider cannot be wired up
+more trusted than its role:
+
+- `PLANNER` → `Origin.MODEL`. May propose actions.
+- `RESEARCHER` → `Origin.WORLD`. **Perplexity and anything like it.** A research
+  answer is web content with a model paraphrasing it, so it is material, never a
+  plan. `ActionParser` refuses a researcher reply by construction; use
+  `ResearchIntake.toObservation()`, which runs it through the injection scanner
+  like any page text.
+
+`MiniJson` accepts exactly one shape: a single flat object with string values.
+Nested objects, arrays, numbers, booleans, null, duplicate keys and raw control
+characters are rejected, not coerced. It exists instead of `org.json` because
+`org.json` is Android-only, which would put the parser out of reach of the
+tests that have to prove a malformed reply is refused — and because a full
+parser accepts far more shapes than this protocol needs.
+
+`PlannerChain` asks the **local planner first**, on purpose: a deterministic
+parser that handles the task costs nothing, leaks nothing and cannot be talked
+out of its answer. Without `cloudConsent` nothing leaves the device.
+
+### Contract for whoever writes the network adapter
+
+Not enforceable by the compiler, so it is review's job:
+
+- API key in a request **header** (`x-goog-api-key` for Gemini), never in the
+  URL or query string, where it lands in proxy logs and crash reports.
+- Key read from the keystore at call time, never written to a log or journal.
+- Request body is exactly what `PromptBuilder` produced.
+- The model ID is verified against the provider's model list, not taken from a
+  handover note.
+- A provider's own `requiresConfirmation` flag is never trusted. Approval is the
+  gate's decision and the user's.
+
+## For Gemini (#2)
+
+`ScreenState` should produce `Observation` objects directly:
+
+```kotlin
+Observation(
+    runId = run.runId, step = run.steps,
+    kind = ObservationKind.SCREEN_TREE,
+    text = TaggedText.fromWorld(compactJson),
+    capturedAtMillis = SystemClock.elapsedRealtime(),
+    sourceLabel = packageName
+)
+```
+
+Then `run.observe(observation)` returns the `InjectionReport` and journals it.
+Masking `isPassword` nodes before serialisation stays correct and necessary —
+the gate's `targetIsPasswordField` is the second barrier, not a replacement.
+
+`GateContext.currentPackage` must be the package actually in the foreground at
+decision time, not when the observation was taken. The staleness check covers
+the gap but cannot see a package switch on its own.
+
+## For ChatGPT (#3)
+
+Wiring order: `TaskParser` or `PlannerChain` → `Proposal` → `AgentRun.evaluate`
+→ `StepDecision`. Show `NeedsApproval` in the existing dialog; `Refused` is a
+status line plus a journal entry, not a crash. `cancel()` behind the Stopp
+button.
+
+`PolicyConfig.milestone01()` matches what ships today. `milestone03()` adds
+`READ_SCREEN` for an explicit package list. Writing actions need a new config
+and a review, not a flag flip.
+
+## Relationship to PR #3
+
+PR #3 hardens `Planner.kt` along the same findings this core was built on, and
+the two agree: typed results instead of exceptions, case-insensitive prefixes,
+bounded payloads, unknown proposals refused locally.
+
+They overlap in one place: `TaskParser` here and `LocalPlanner` there both map
+German command text to an action. They are kept apart for now because
+`TaskParser` speaks the core's types (`TaggedText`, `Proposal`,
+`AgentAction`) and `LocalPlanner` speaks the UI's. Consolidating onto one is
+worth doing once PR #3 is merged; doing it before would mean editing a file that
+is under review in another PR.
+
+Review notes on PR #3 are in the PR itself.

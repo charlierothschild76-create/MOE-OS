@@ -1,0 +1,267 @@
+package org.moe.agent.core
+
+import java.net.URI
+
+/** The gate's verdict on one proposal. */
+sealed interface PolicyDecision {
+    /**
+     * The action may run. [requiresApproval] false is only ever returned for
+     * actions that touch nothing outside this app; see
+     * [PolicyGate.NEVER_AUTO_APPROVABLE].
+     */
+    data class Allow(val requiresApproval: Boolean, val note: String) : PolicyDecision
+
+    /** The action must not run. [code] is stable and testable, [reason] is for people. */
+    data class Deny(val code: String, val reason: String) : PolicyDecision
+}
+
+/**
+ * Which packages the agent may observe.
+ *
+ * This is an allowlist first and a blocklist second, on purpose. A blocklist of
+ * sensitive apps is unbounded: every banking app not on the list is readable,
+ * and the list can never be complete. An allowlist is bounded by what the user
+ * actually asked for. The blocklist stays as a second barrier, so that a
+ * mistake in the allowlist does not immediately expose a password manager.
+ */
+data class PackagePolicy(
+    val allowedPackages: Set<String> = emptySet(),
+    val blockedPackages: Set<String> = DEFAULT_BLOCKED
+) {
+    companion object {
+        /**
+         * Packages that are refused even if they appear in the allowlist.
+         * Credential stores, authenticators, the settings app and the installer:
+         * anything that can grant rights or hand out secrets.
+         *
+         * Deliberately NOT an attempt to enumerate banking apps. That is what
+         * [allowedPackages] is for.
+         */
+        val DEFAULT_BLOCKED: Set<String> = setOf(
+            "com.android.settings",
+            "com.android.keychain",
+            "com.android.certinstaller",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.android.vending",
+            "com.google.android.gms",
+            "com.google.android.apps.authenticator2",
+            "com.azure.authenticator",
+            "com.x8bit.bitwarden",
+            "com.lastpass.lpandroid",
+            // OEM security and device-management surfaces.
+            "com.miui.securitycenter",
+            "com.samsung.android.lool",
+            "com.samsung.android.sm",
+            "com.coloros.safecenter",
+            "com.huawei.systemmanager"
+        )
+    }
+}
+
+/**
+ * Configuration of what is currently permitted. Meant to be read from a file so
+ * that narrowing the agent's scope does not need a rebuild.
+ *
+ * What this config can do: widen or narrow the set of allowed actions and
+ * packages. What it cannot do: unlock anything in [PolicyGate.HARD_REFUSALS] or
+ * make a writing action auto-approvable. Those checks run before the config is
+ * consulted.
+ */
+data class PolicyConfig(
+    val allowedActions: Set<ActionKind>,
+    val packages: PackagePolicy = PackagePolicy(),
+    val maxValueLength: Int = 4000,
+    /** Hosts the agent must not open, in addition to the structural checks. */
+    val blockedHosts: Set<String> = emptySet()
+) {
+    companion object {
+        /**
+         * Milestone 0.1: navigation and answering only, no writing actions and
+         * no screen reading. Matches what the shipped prototype can do.
+         */
+        fun milestone01() = PolicyConfig(
+            allowedActions = setOf(
+                ActionKind.SEARCH, ActionKind.OPEN_URL, ActionKind.SHOW_MAP,
+                ActionKind.ANSWER, ActionKind.FINISH
+            )
+        )
+
+        /**
+         * Milestone 0.3: adds read-only screen observation for an explicit list
+         * of packages. Still no writing actions.
+         */
+        fun milestone03(readablePackages: Set<String>) = PolicyConfig(
+            allowedActions = setOf(
+                ActionKind.SEARCH, ActionKind.OPEN_URL, ActionKind.SHOW_MAP,
+                ActionKind.ANSWER, ActionKind.READ_SCREEN, ActionKind.FINISH
+            ),
+            packages = PackagePolicy(allowedPackages = readablePackages)
+        )
+    }
+}
+
+/**
+ * The local decision point. Pure Kotlin, no Android, no model, no network.
+ *
+ * The gate is the one component that must never ask a model anything. The
+ * moment a decision in here consults a model, it stops being a gate and becomes
+ * another proposal.
+ */
+object PolicyGate {
+
+    /**
+     * Refused regardless of configuration. These are the cases where a wrong
+     * decision cannot be taken back by the user afterwards.
+     */
+    val HARD_REFUSALS: Set<ActionKind> = setOf(ActionKind.UNKNOWN)
+
+    /**
+     * Actions that always need a human to press a button, whatever the config
+     * says. Everything that leaves the app or changes something outside it.
+     */
+    val NEVER_AUTO_APPROVABLE: Set<ActionKind> = setOf(
+        ActionKind.OPEN_URL, ActionKind.SEARCH, ActionKind.SHOW_MAP,
+        ActionKind.CLICK_NODE, ActionKind.INPUT_TEXT
+    )
+
+    /** Hosts that are never reachable, whatever the config says. */
+    private val LOOPBACK_AND_PRIVATE = listOf(
+        Regex("""^localhost$""", RegexOption.IGNORE_CASE),
+        Regex("""^127\.\d+\.\d+\.\d+$"""),
+        Regex("""^10\.\d+\.\d+\.\d+$"""),
+        Regex("""^192\.168\.\d+\.\d+$"""),
+        Regex("""^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$"""),
+        Regex("""^169\.254\.\d+\.\d+$"""),
+        Regex("""^\[?::1\]?$"""),
+        Regex("""\.local$""", RegexOption.IGNORE_CASE)
+    )
+
+    /**
+     * Structural URL check. Stricter than a scheme comparison:
+     *
+     *  - the scheme is compared case-insensitively, so `HTTPS://x` is accepted
+     *    as https rather than silently falling through to a refusal path,
+     *  - user info is refused, which kills `https://real.example@evil.example`,
+     *  - a non-default port is refused,
+     *  - loopback and private addresses are refused, so a page cannot steer the
+     *    agent at a service on the phone or in the home network.
+     */
+    fun isAllowedUrl(value: String, blockedHosts: Set<String> = emptySet()): Boolean {
+        val uri = try { URI(value) } catch (_: Exception) { return false }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "https") return false
+        val host = uri.host?.lowercase()
+        if (host.isNullOrBlank()) return false
+        if (uri.userInfo != null) return false
+        if (uri.port != -1 && uri.port != 443) return false
+        if (LOOPBACK_AND_PRIVATE.any { it.containsMatchIn(host) }) return false
+        if (blockedHosts.any { it.equals(host, ignoreCase = true) }) return false
+        return true
+    }
+
+    /**
+     * Decide whether [proposal] may run.
+     *
+     * Order matters and is part of the contract: hard refusals, then origin,
+     * then freshness, then the configured allowlist, then per-action checks.
+     * Config is consulted last so that no configuration can unlock an earlier
+     * refusal.
+     */
+    fun evaluate(
+        proposal: Proposal,
+        config: PolicyConfig,
+        context: GateContext
+    ): PolicyDecision {
+        val action = proposal.action
+
+        // 1. Hard refusals. Not configurable.
+        if (action.kind in HARD_REFUSALS) {
+            val name = (action as? AgentAction.Unknown)?.rawName ?: action.kind.name
+            return PolicyDecision.Deny("unknown-action", "Unbekannte Aktion '$name' abgelehnt.")
+        }
+
+        // 2. A proposal may not originate from world content. A model may
+        //    propose; a web page may not, however the text is worded.
+        if (proposal.proposedBy == Origin.WORLD) {
+            return PolicyDecision.Deny(
+                "untrusted-origin",
+                "Vorschlag stammt aus Seiteninhalt und wird nicht ausgeführt."
+            )
+        }
+
+        // 3. Freshness. A plan built on a screen that has since changed would
+        //    act on whatever moved into that position.
+        val basis = proposal.basedOn
+        if (basis != null && basis.isStaleAt(context.nowMillis, context.observationMaxAgeMillis)) {
+            return PolicyDecision.Deny(
+                "stale-observation",
+                "Beobachtung ist veraltet, Plan wird verworfen."
+            )
+        }
+
+        // 4. The configured allowlist.
+        if (action.kind !in config.allowedActions) {
+            return PolicyDecision.Deny(
+                "not-allowlisted",
+                "Aktion ${action.kind} ist in dieser Ausbaustufe nicht freigegeben."
+            )
+        }
+
+        // 5. Package scope, for anything that touches another app's surface.
+        if (action.kind in setOf(ActionKind.READ_SCREEN, ActionKind.CLICK_NODE, ActionKind.INPUT_TEXT)) {
+            val pkg = context.currentPackage
+                ?: return PolicyDecision.Deny("no-package", "Aktuelles Paket unbekannt.")
+            if (pkg in config.packages.blockedPackages) {
+                return PolicyDecision.Deny("blocked-package", "Paket $pkg ist gesperrt.")
+            }
+            if (pkg !in config.packages.allowedPackages) {
+                return PolicyDecision.Deny("package-not-allowlisted", "Paket $pkg ist nicht freigegeben.")
+            }
+        }
+
+        // 6. Per-action checks.
+        val lengthProblem = tooLong(action, config.maxValueLength)
+        if (lengthProblem != null) return lengthProblem
+
+        when (action) {
+            is AgentAction.OpenUrl ->
+                if (!isAllowedUrl(action.url, config.blockedHosts)) {
+                    return PolicyDecision.Deny("bad-url", "Nur direkte HTTPS-Adressen ohne Sonderfälle erlaubt.")
+                }
+            is AgentAction.InputText ->
+                // No configuration unlocks typing into a password field.
+                if (context.targetIsPasswordField) {
+                    return PolicyDecision.Deny("password-field", "Eingabe in Passwortfelder ist ausgeschlossen.")
+                }
+            else -> Unit
+        }
+
+        val needsApproval = action.kind in NEVER_AUTO_APPROVABLE
+        return PolicyDecision.Allow(
+            requiresApproval = needsApproval,
+            note = if (needsApproval) "Freigabe durch Nutzer erforderlich." else "Ohne Aussenwirkung."
+        )
+    }
+
+    private fun tooLong(action: AgentAction, max: Int): PolicyDecision.Deny? {
+        val value = when (action) {
+            is AgentAction.Search -> action.query
+            is AgentAction.OpenUrl -> action.url
+            is AgentAction.ShowMap -> action.place
+            is AgentAction.Answer -> action.text
+            is AgentAction.InputText -> action.text
+            is AgentAction.ReadScreen -> action.reason
+            is AgentAction.ClickNode -> action.label
+            is AgentAction.Unknown -> action.rawName
+            AgentAction.Finish -> ""
+        }
+        if (action.kind != ActionKind.FINISH && value.isBlank()) {
+            return PolicyDecision.Deny("empty-value", "Aktion ohne Inhalt abgelehnt.")
+        }
+        if (value.length > max) {
+            return PolicyDecision.Deny("too-long", "Wert überschreitet $max Zeichen.")
+        }
+        return null
+    }
+}
