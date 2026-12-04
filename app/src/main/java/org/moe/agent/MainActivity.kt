@@ -99,10 +99,12 @@ class MainActivity : Activity() {
     private fun propose() {
         pending?.dismiss()
         val ticket = ++generation
-        val plan = try { LocalPlanner.plan(task.text.toString()) }
-        catch (e: IllegalArgumentException) {
-            status.text = e.message ?: "Ungültiger Auftrag"
-            return
+        val plan = when (val result = LocalPlanner.plan(task.text.toString())) {
+            is PlanResult.Allowed -> result.plan
+            is PlanResult.Rejected -> {
+                status.text = result.reason
+                return
+            }
         }
         if (plan.action == Action.ANSWER) {
             status.text = plan.value
