@@ -153,15 +153,14 @@ class AgentRun(
             return finish(RunResult.BudgetExhausted(stepsTaken, "Schrittbudget"), "Schrittbudget erschöpft.")
         }
 
-        val elapsed = clock() - startedAt
-        if (elapsed > budget.maxWallClockMillis) {
+        if (outOfTime()) {
             return finish(RunResult.BudgetExhausted(stepsTaken, "Zeitbudget"), "Zeitbudget erschöpft.")
         }
 
-        if (proposal.action is AgentAction.Finish) {
-            return finish(RunResult.Completed(stepsTaken, lastAnswer), "Agent meldet Auftrag erledigt.")
-        }
-
+        // Finish goes through the gate like everything else. An early return
+        // here let a Finish proposal of Origin.WORLD, or one resting on a stale
+        // observation, end the run and report success — a page could stop the
+        // agent and have it claim the task was done.
         return when (val decision = PolicyGate.evaluate(proposal, config, context)) {
             is PolicyDecision.Deny -> {
                 log("denied", "${decision.code}: ${decision.reason}")
@@ -170,6 +169,12 @@ class AgentRun(
             }
             is PolicyDecision.Allow -> {
                 log("allowed", "${proposal.action.kind}: ${decision.note}")
+                if (proposal.action is AgentAction.Finish) {
+                    return finish(
+                        RunResult.Completed(stepsTaken, lastAnswer),
+                        "Agent meldet Auftrag erledigt."
+                    )
+                }
                 // An answer is the run's output; remember it so the run can
                 // report it when it finishes.
                 (proposal.action as? AgentAction.Answer)?.let { lastAnswer = it.text }
@@ -178,6 +183,9 @@ class AgentRun(
             }
         }
     }
+
+    /** True once the run has used up its wall-clock budget. */
+    private fun outOfTime(): Boolean = clock() - startedAt > budget.maxWallClockMillis
 
     /** The user declined an action in the approval dialog. */
     fun approvalDeclined(proposal: Proposal): StepDecision {
@@ -205,6 +213,17 @@ class AgentRun(
             val result = finished ?: RunResult.StoppedByUser(stepsTaken)
             finished = result
             return StepDecision.Finished(result)
+        }
+
+        // The deadline is checked here too, not only in evaluate(). The retry
+        // path never passes through evaluate(), so a slow failing action could
+        // otherwise keep asking for another attempt long after the time budget
+        // was gone.
+        if (outOfTime()) {
+            return finish(
+                RunResult.BudgetExhausted(stepsTaken, "Zeitbudget"),
+                "Zeitbudget beim Verbuchen des Ergebnisses erschöpft."
+            )
         }
 
         return when (outcome) {

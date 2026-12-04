@@ -125,17 +125,7 @@ object PolicyGate {
         ActionKind.CLICK_NODE, ActionKind.INPUT_TEXT
     )
 
-    /** Hosts that are never reachable, whatever the config says. */
-    private val LOOPBACK_AND_PRIVATE = listOf(
-        Regex("""^localhost$""", RegexOption.IGNORE_CASE),
-        Regex("""^127\.\d+\.\d+\.\d+$"""),
-        Regex("""^10\.\d+\.\d+\.\d+$"""),
-        Regex("""^192\.168\.\d+\.\d+$"""),
-        Regex("""^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$"""),
-        Regex("""^169\.254\.\d+\.\d+$"""),
-        Regex("""^\[?::1\]?$"""),
-        Regex("""\.local$""", RegexOption.IGNORE_CASE)
-    )
+    private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
     /**
      * Structural URL check. Stricter than a scheme comparison:
@@ -144,18 +134,42 @@ object PolicyGate {
      *    as https rather than silently falling through to a refusal path,
      *  - user info is refused, which kills `https://real.example@evil.example`,
      *  - a non-default port is refused,
-     *  - loopback and private addresses are refused, so a page cannot steer the
-     *    agent at a service on the phone or in the home network.
+     *  - **every** IP literal is refused, v4 and v6, rather than a list of
+     *    private ranges. Enumerating ranges missed `[0:0:0:0:0:0:0:1]`,
+     *    `[::ffff:127.0.0.1]` and `[fd00::1]`, which all reached the phone or
+     *    the local network. Refusing literals outright has no false negatives
+     *    to maintain, and a user agent has no business being pointed at a bare
+     *    address at this stage,
+     *  - single-label hosts (`https://router/`, `https://localhost/`) are
+     *    refused: a name with no dot resolves inside the local network,
+     *  - `.local` is refused, which is mDNS.
+     *
+     * **This is a lexical check, not network isolation.** A perfectly ordinary
+     * domain name can resolve to 127.0.0.1 or to a private address, and nothing
+     * here would notice. Treating this function as a guarantee that the agent
+     * cannot reach the local network would be wrong. Real isolation needs DNS
+     * resolution and address classification at connect time, which belongs in
+     * the Android networking layer, not in the core.
      */
     fun isAllowedUrl(value: String, blockedHosts: Set<String> = emptySet()): Boolean {
         val uri = try { URI(value) } catch (_: Exception) { return false }
         val scheme = uri.scheme?.lowercase() ?: return false
         if (scheme != "https") return false
-        val host = uri.host?.lowercase()
-        if (host.isNullOrBlank()) return false
         if (uri.userInfo != null) return false
         if (uri.port != -1 && uri.port != 443) return false
-        if (LOOPBACK_AND_PRIVATE.any { it.containsMatchIn(host) }) return false
+
+        val host = uri.host?.lowercase()
+        if (host.isNullOrBlank()) return false
+
+        // URI.getHost() returns an IPv6 literal wrapped in square brackets, in
+        // whatever form it was written. Refusing the bracket form covers every
+        // notation at once: compressed, expanded and IPv4-mapped.
+        if (host.startsWith("[") || host.contains(':')) return false
+        if (IPV4_LITERAL.matches(host)) return false
+        // No dot means the name is resolved inside the local network.
+        if (!host.contains('.')) return false
+        if (host.endsWith(".local")) return false
+
         if (blockedHosts.any { it.equals(host, ignoreCase = true) }) return false
         return true
     }

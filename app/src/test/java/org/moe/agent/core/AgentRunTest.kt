@@ -2,6 +2,7 @@ package org.moe.agent.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -194,6 +195,92 @@ class AgentRunTest {
         r.approvalDeclined(search())
         val second = r.approvalDeclined(search())
         assertTrue(second is StepDecision.Finished)
+    }
+
+    // --- Finish goes through the gate like everything else ---------------------
+
+    @Test
+    fun finishProposedByPageContentIsRefused() {
+        // Otherwise a page could stop the agent and have it report success.
+        val clock = TestClock()
+        val r = run(budget = RunBudget(maxConsecutiveFailures = 5), clock = clock)
+        val decision = r.evaluate(
+            Proposal(AgentAction.Finish, Origin.WORLD, "fertig", null), ctx(clock)
+        )
+        assertTrue(decision is StepDecision.Refused)
+        assertEquals("untrusted-origin", (decision as StepDecision.Refused).denial.code)
+        assertNull("the run must not have completed", r.result())
+    }
+
+    @Test
+    fun finishRestingOnAStaleObservationIsRefused() {
+        val clock = TestClock(100_000L)
+        val r = run(budget = RunBudget(maxConsecutiveFailures = 5), clock = clock)
+        val old = Observation(
+            runId = "run-1", step = 0, kind = ObservationKind.SCREEN_TREE,
+            text = TaggedText.fromWorld("x"),
+            capturedAtMillis = 1_000L, sourceLabel = "test"
+        )
+        val decision = r.evaluate(
+            Proposal(AgentAction.Finish, Origin.MODEL, "fertig", old), ctx(clock)
+        )
+        assertTrue(decision is StepDecision.Refused)
+        assertEquals("stale-observation", (decision as StepDecision.Refused).denial.code)
+    }
+
+    @Test
+    fun finishIsRefusedWhenNotInTheAllowlist() {
+        val clock = TestClock()
+        val narrow = AgentRun(
+            runId = "run-1", task = TaggedText.fromUser("Suche nach Android"),
+            budget = RunBudget(maxConsecutiveFailures = 5),
+            config = PolicyConfig(allowedActions = setOf(ActionKind.ANSWER)),
+            clock = clock
+        )
+        val decision = narrow.evaluate(
+            Proposal(AgentAction.Finish, Origin.MODEL, "fertig", null), ctx(clock)
+        )
+        assertEquals("not-allowlisted", (decision as StepDecision.Refused).denial.code)
+    }
+
+    // --- The deadline also bounds the retry path -------------------------------
+
+    @Test
+    fun retryIsNotOfferedAfterTheDeadline() {
+        // The retry path never passes through evaluate(), so without its own
+        // check a slow failing action could keep asking for another attempt.
+        val clock = TestClock()
+        val r = run(
+            budget = RunBudget(maxWallClockMillis = 1_000L, maxRetriesPerStep = 5),
+            clock = clock
+        )
+        r.evaluate(search(), ctx(clock))
+        clock.now = 2_000L
+        val decision = r.recordOutcome(Outcome.Retryable("langsam"), r.currentEpoch)
+        assertFalse("no retry after the deadline", decision is StepDecision.Retry)
+        assertTrue(decision is StepDecision.Finished)
+        assertEquals("Zeitbudget", (r.result() as RunResult.BudgetExhausted).what)
+    }
+
+    @Test
+    fun successAfterTheDeadlineAlsoEndsTheRun() {
+        val clock = TestClock()
+        val r = run(budget = RunBudget(maxWallClockMillis = 1_000L), clock = clock)
+        r.evaluate(search(), ctx(clock))
+        clock.now = 5_000L
+        assertTrue(r.recordOutcome(Outcome.Success(null), r.currentEpoch) is StepDecision.Finished)
+    }
+
+    @Test
+    fun retryStillWorksInsideTheDeadline() {
+        val clock = TestClock()
+        val r = run(
+            budget = RunBudget(maxWallClockMillis = 10_000L, maxRetriesPerStep = 2),
+            clock = clock
+        )
+        r.evaluate(search(), ctx(clock))
+        clock.now = 500L
+        assertTrue(r.recordOutcome(Outcome.Retryable("Netz weg"), r.currentEpoch) is StepDecision.Retry)
     }
 
     // --- Finish and answers ----------------------------------------------------

@@ -130,6 +130,52 @@ class PolicyGateTest {
     }
 
     @Test
+    fun everyIpv6NotationIsRefused() {
+        // Enumerating private ranges let these through: compressed, expanded,
+        // IPv4-mapped and unique-local forms all reached the phone or the LAN.
+        val bad = listOf(
+            "https://[::1]/",
+            "https://[0:0:0:0:0:0:0:1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[fd00::1]/",
+            "https://[fe80::1]/",
+            "https://[2001:db8::1]/",
+            "https://[::]/"
+        )
+        for (url in bad) assertFalse(url, PolicyGate.isAllowedUrl(url))
+    }
+
+    @Test
+    fun everyIpv4LiteralIsRefusedNotJustPrivateRanges() {
+        // A public literal is refused too: a user agent has no business being
+        // pointed at a bare address, and a range list is one more thing to keep
+        // correct forever.
+        for (url in listOf("https://8.8.8.8/", "https://1.1.1.1/", "https://203.0.113.5/")) {
+            assertFalse(url, PolicyGate.isAllowedUrl(url))
+        }
+    }
+
+    @Test
+    fun singleLabelHostsAreRefused() {
+        // A name with no dot resolves inside the local network.
+        for (url in listOf("https://router/", "https://intranet/start", "https://nas/")) {
+            assertFalse(url, PolicyGate.isAllowedUrl(url))
+        }
+    }
+
+    @Test
+    fun ordinaryDomainsStillPass() {
+        for (url in listOf(
+            "https://example.com",
+            "https://www.google.com/search?q=android",
+            "https://sub.domain.example/pfad?a=1&b=2",
+            "https://xn--mller-kva.example/"
+        )) {
+            assertTrue(url, PolicyGate.isAllowedUrl(url))
+        }
+    }
+
+    @Test
     fun blockedHostIsRefused() {
         assertFalse(PolicyGate.isAllowedUrl("https://tracker.example", setOf("tracker.example")))
         assertTrue(PolicyGate.isAllowedUrl("https://ok.example", setOf("tracker.example")))

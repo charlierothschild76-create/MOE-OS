@@ -5,7 +5,7 @@ Issue #1. Branch `claude/agent-core`. Base commit `efad733`.
 Pure Kotlin, no Android imports anywhere in the package. That is a hard rule,
 not a preference: it keeps every security decision reachable from plain JVM unit
 tests, which is where the proof lives. `app/src/test/java/org/moe/agent/core/`
-holds 98 of them.
+holds 108 of them.
 
 The core does not replace `org.moe.agent.Planner`. The existing planner is the
 one-shot UI path that ships today; this package is the multi-step layer above
@@ -82,14 +82,27 @@ is worth doing and is done, but it is not the mechanism to rely on.
 
 `isAllowedUrl()` is stricter than a scheme check: case-insensitive scheme, no
 user info (kills `https://real.example@evil.example`), no non-default port, and
-no loopback, private-range, link-local or `.local` host, so a page cannot steer
-the agent at a service on the phone or in the home network.
+**no IP literal at all** — v4 or v6, in any notation. An earlier version
+enumerated private ranges and let `[0:0:0:0:0:0:0:1]`, `[::ffff:127.0.0.1]` and
+`[fd00::1]` through. Refusing literals outright has no false negatives to keep
+correct, and a user agent has no business being pointed at a bare address at
+this stage. Single-label hosts (`https://router/`) and `.local` are refused too,
+because both resolve inside the local network.
+
+> **This is a lexical check, not network isolation.** An ordinary domain name
+> can resolve to `127.0.0.1` or to a private address and nothing here would
+> notice. Real isolation needs DNS resolution and address classification at
+> connect time, in the Android networking layer. Do not cite this function as
+> proof that the agent cannot reach the local network.
 
 Nothing that leaves the app is ever auto-approvable: `NEVER_AUTO_APPROVABLE`
 covers SEARCH, OPEN_URL, SHOW_MAP, CLICK_NODE, INPUT_TEXT. Typing into a
 password field is refused with no configuration path around it.
 
 ## Multi-step run (`AgentRun.kt`)
+
+Finish passes through the gate like every other action, so a proposal that the
+gate would refuse cannot end the run and report success.
 
 Bounded and cancellable. There is deliberately **no loop inside the core** — it
 returns one `StepDecision` at a time and waits to be called again, because the
